@@ -224,40 +224,62 @@ export class GarminAdapter implements GarminWorkoutTransport {
 
   async getCoachingSnapshot(date: string) {
     assertGarminConfig();
-    const sources = await Promise.all([
-      settled(
-        "trainingReadiness",
-        this.client.get(GarminRoutes.trainingReadiness(date))
-      ),
-      settled(
-        "trainingLoad",
-        this.client.get(GarminRoutes.trainingStatus(date))
-      ),
-      settled(
-        "sleep",
-        this.client.get(GarminRoutes.sleep, {
-          date,
-          nonSleepBufferMinutes: 60,
+    const personalReads = () =>
+      Promise.all([
+        settled(
+          "sleep",
+          this.client.get(GarminRoutes.sleep, {
+            date,
+            nonSleepBufferMinutes: 60,
+          })
+        ),
+        settled(
+          "bodyBattery",
+          this.client.get(GarminRoutes.bodyBattery, { date })
+        ),
+        settled("hrv", this.client.get(GarminRoutes.hrv(date))),
+        settled(
+          "heartRate",
+          this.client.get(GarminRoutes.dailyHeartRate, { date })
+        ),
+        settled(
+          "activities",
+          this.client.get(GarminRoutes.activities, { start: 0, limit: 10 })
+        ),
+      ]);
+    const ssoReads = () =>
+      Promise.all([
+        settled(
+          "trainingReadiness",
+          this.client.get(GarminRoutes.trainingReadiness(date))
+        ),
+        settled(
+          "trainingLoad",
+          this.client.get(GarminRoutes.trainingStatus(date))
+        ),
+        settled("profile", this.getRawProfile()),
+      ]);
+    // A Personal API cooldown is a signal to stop making extra Garmin login
+    // requests. Keep legacy SSO-only operation unchanged when no key is set.
+    const sources = this.client.hasPersonalApi
+      ? await personalReads().then(async (personal) => {
+          const limited = personal.find(
+            (source) =>
+              source.status === "unavailable" &&
+              source.error.includes("Garmin Personal API") &&
+              source.error.includes("rate limit reached")
+          );
+          const sso = limited
+            ? ["trainingReadiness", "trainingLoad", "profile"].map((name) => ({
+                name,
+                status: "unavailable" as const,
+                error:
+                  "SSO read skipped during Garmin Personal API rate-limit cooldown",
+              }))
+            : await ssoReads();
+          return [...personal, ...sso];
         })
-      ),
-      settled(
-        "bodyBattery",
-        this.client.get(GarminRoutes.bodyBattery, { date })
-      ),
-      settled("hrv", this.client.get(GarminRoutes.hrv(date))),
-      settled(
-        "heartRate",
-        this.client.get(GarminRoutes.dailyHeartRate, { date })
-      ),
-      settled(
-        "activities",
-        this.client.get(GarminRoutes.activities, {
-          start: 0,
-          limit: 10,
-        })
-      ),
-      settled("profile", this.getRawProfile()),
-    ]);
+      : (await Promise.all([personalReads(), ssoReads()])).flat();
     const byName = Object.fromEntries(
       sources.map((source) => [source.name, source])
     );

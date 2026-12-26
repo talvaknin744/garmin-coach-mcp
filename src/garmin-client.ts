@@ -29,6 +29,7 @@ export type GarminResponse = {
   status: number;
   text: string;
   content: Buffer;
+  retryAfter?: string;
 };
 
 export type GarminRequester = (
@@ -149,7 +150,12 @@ async function personalRequester(
       signal: AbortSignal.timeout(Math.ceil(options.timeout * 1000)),
     });
     const content = Buffer.from(await response.arrayBuffer());
-    return { status: response.status, text: content.toString("utf8"), content };
+    return {
+      status: response.status,
+      text: content.toString("utf8"),
+      content,
+      retryAfter: response.headers.get("retry-after") ?? undefined,
+    };
   } catch {
     throw new Error(
       `Garmin Personal API ${method === "POST" ? "token exchange" : "read"} transport failed`
@@ -283,6 +289,10 @@ export class GarminClient {
     }
   }
 
+  get hasPersonalApi(): boolean {
+    return Boolean(this.personal);
+  }
+
   async get(
     path: string,
     params: Record<string, string | number | boolean> = {}
@@ -385,6 +395,9 @@ export class GarminClient {
         refreshed = true;
         provider.invalidate(token);
         continue;
+      }
+      if (response.status === 429) {
+        throw provider.rateLimit("read", response.retryAfter);
       }
       const retryable = response.status >= 500;
       if (retryable && attempt < this.retryDelaysMs.length) {

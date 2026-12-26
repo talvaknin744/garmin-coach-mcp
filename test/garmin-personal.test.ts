@@ -2,12 +2,16 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  GarminApiError,
   GarminClient,
   assertGarminConfig,
   type GarminResponse,
 } from "../src/garmin-client.js";
-import { parseTokenResponse, toPersonalRoute } from "../src/garmin-personal.js";
+import {
+  PersonalApiRateLimitError,
+  PersonalApiTokenProvider,
+  parseTokenResponse,
+  toPersonalRoute,
+} from "../src/garmin-personal.js";
 
 const KEY = "GCDC_test-key-that-must-never-appear";
 
@@ -137,8 +141,8 @@ test("persistent 429 surfaces a rate-limit error without touching SSO", async ()
   await assert.rejects(
     client.get("hrv-service/hrv/2026-10-24"),
     (error: unknown) =>
-      error instanceof GarminApiError &&
-      error.status === 429 &&
+      error instanceof PersonalApiRateLimitError &&
+      error.retryAfterSeconds === 900 &&
       !error.message.includes(KEY)
   );
   assert.equal(calls.filter((call) => call.method === "GET").length, 1);
@@ -247,4 +251,28 @@ test("Body Battery mapping preserves the requested date", () => {
       params: { startDate: "2026-10-23", endDate: "2026-10-23" },
     }
   );
+});
+
+test("token exchange honors Retry-After and coalesces repeated calls during cooldown", async () => {
+  let now = 1000;
+  let calls = 0;
+  const provider = new PersonalApiTokenProvider({
+    apiKey: KEY,
+    baseUrl: "https://personal.connectapi.garmin.com",
+    impersonate: "chrome",
+    now: () => now,
+    requester: async () => {
+      calls++;
+      return calls === 1
+        ? { ...res(429), retryAfter: "1200" }
+        : res(200, jwt(4_000_000_000));
+    },
+  });
+  await assert.rejects(provider.getToken(), /retry after 1200 seconds/);
+  now += 10;
+  await assert.rejects(provider.getToken(), /retry after 1190 seconds/);
+  assert.equal(calls, 1);
+  now += 1190;
+  assert.equal(await provider.getToken(), jwt(4_000_000_000));
+  assert.equal(calls, 2);
 });

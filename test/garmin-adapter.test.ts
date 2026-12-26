@@ -158,3 +158,51 @@ test("snapshot returns independent HRV and Body Battery while SSO fails", async 
     else process.env.GARMIN_PERSONAL_API_KEY = previous;
   }
 });
+
+test("snapshot rate limit does not attempt fallback SSO reads", async () => {
+  const previous = process.env.GARMIN_PERSONAL_API_KEY;
+  process.env.GARMIN_PERSONAL_API_KEY = "fake-key";
+  let ssoCalls = 0;
+  let exchanges = 0;
+  try {
+    const client = new GarminClient({
+      personalApiKey: "fake-key",
+      tokenProvider: {
+        getToken: async () => {
+          ssoCalls++;
+          throw new Error("SSO must not be attempted");
+        },
+        recoverRejectedToken: async () => {
+          ssoCalls++;
+          throw new Error("SSO must not be attempted");
+        },
+      },
+      requester: async () => {
+        exchanges++;
+        return {
+          status: 429,
+          text: "",
+          content: Buffer.alloc(0),
+          retryAfter: "1200",
+        };
+      },
+    });
+    const adapter = new GarminAdapter(client);
+    for (let i = 0; i < 2; i++) {
+      const snapshot = await adapter.getCoachingSnapshot("2026-10-23");
+      assert.match(
+        snapshot.freshness.sources.hrv.error ?? "",
+        /retry after 1200 seconds/
+      );
+      assert.match(
+        snapshot.freshness.sources.trainingReadiness.error ?? "",
+        /SSO read skipped/
+      );
+    }
+    assert.equal(ssoCalls, 0);
+    assert.equal(exchanges, 1);
+  } finally {
+    if (previous === undefined) delete process.env.GARMIN_PERSONAL_API_KEY;
+    else process.env.GARMIN_PERSONAL_API_KEY = previous;
+  }
+});

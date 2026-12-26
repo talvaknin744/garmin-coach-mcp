@@ -6,6 +6,7 @@ const TOKEN_PATH =
   "personalapitoken-service/personal-api/personal-api-key/token";
 const REFRESH_SKEW_SECONDS = 300;
 const FALLBACK_TOKEN_TTL_SECONDS = 23 * 3600;
+const DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 15 * 60;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 type Params = Record<string, string | number | boolean>;
@@ -129,6 +130,18 @@ export function parseTokenResponse(
   };
 }
 
+export class PersonalApiRateLimitError extends Error {
+  constructor(
+    readonly stage: "token exchange" | "read",
+    readonly retryAfterSeconds: number
+  ) {
+    super(
+      `Garmin Personal API ${stage} rate limit reached; retry after ${retryAfterSeconds} seconds`
+    );
+    this.name = "PersonalApiRateLimitError";
+  }
+}
+
 export type PersonalTokenProviderOptions = {
   apiKey: string;
   baseUrl: string;
@@ -146,6 +159,8 @@ export type PersonalTokenProviderOptions = {
 export class PersonalApiTokenProvider {
   private cached: { token: string; expiresAt: number } | undefined;
   private pending: Promise<string> | undefined;
+  private cooldownUntil = 0;
+  private cooldownStage: "token exchange" | "read" = "token exchange";
   private readonly now: () => number;
 
   constructor(private readonly options: PersonalTokenProviderOptions) {
@@ -153,6 +168,14 @@ export class PersonalApiTokenProvider {
   }
 
   getToken(): Promise<string> {
+    if (this.cooldownUntil > this.now()) {
+      return Promise.reject(
+        new PersonalApiRateLimitError(
+          this.cooldownStage,
+          Math.ceil(this.cooldownUntil - this.now())
+        )
+      );
+    }
     const cached = this.cached;
     if (cached && cached.expiresAt - REFRESH_SKEW_SECONDS > this.now()) {
       return Promise.resolve(cached.token);
@@ -161,6 +184,30 @@ export class PersonalApiTokenProvider {
       this.pending = undefined;
     });
     return this.pending;
+  }
+
+  rateLimit(
+    stage: "token exchange" | "read",
+    retryAfter?: string
+  ): PersonalApiRateLimitError {
+    const now = this.now();
+    const seconds =
+      retryAfter && /^\d+$/.test(retryAfter.trim()) ? Number(retryAfter) : NaN;
+    const date = retryAfter ? Date.parse(retryAfter) / 1000 : NaN;
+    const delay = Number.isFinite(seconds)
+      ? seconds
+      : Number.isFinite(date)
+        ? date - now
+        : DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS;
+    this.cooldownUntil = Math.max(
+      this.cooldownUntil,
+      now + Math.max(60, delay)
+    );
+    this.cooldownStage = stage;
+    return new PersonalApiRateLimitError(
+      stage,
+      Math.ceil(this.cooldownUntil - now)
+    );
   }
 
   invalidate(rejectedToken?: string): void {
@@ -193,7 +240,7 @@ export class PersonalApiTokenProvider {
       );
     }
     if (response.status === 429) {
-      throw new Error("Garmin Personal API token exchange was rate limited");
+      throw this.rateLimit("token exchange", response.retryAfter);
     }
     if (response.status < 200 || response.status >= 300) {
       throw new Error(

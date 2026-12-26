@@ -30,7 +30,7 @@ Garmin SSO logins are rate-limited per account (HTTP 429) and repeated attempts 
 | Sleep, HRV, body battery, resting HR, activities                                 | Personal API key                       |
 | Training readiness/status, profile, HR zones, workouts, calendar, **all writes** | SSO (`GARMIN_EMAIL`/`GARMIN_PASSWORD`) |
 
-The Personal API is pull-only, so `apply_training_week` and the readiness/training-load fields still need SSO. With only the key set, those return a clear "not available through the Personal API key" error. With both set, mapped Personal API reads use ordinary HTTPS and report their own failures without falling back to SSO. Unmapped routes still use SSO; a 429 puts further SSO logins on a cooldown. The coaching snapshot reports `no_data` when HRV or Body Battery receives a successful response without usable readings. Garmin's terms describe the Personal API as for individual use, not multi-user hosting.
+The Personal API is pull-only, so `apply_training_week` and the readiness/training-load fields still need SSO. With only the key set, those return a clear "not available through the Personal API key" error. With both set, mapped Personal API reads use ordinary HTTPS and report their own failures without falling back to SSO. Unmapped routes still use SSO. On a Personal API 429, the process honors Retry-After (or waits 15 minutes if absent) and skips optional SSO reads in the snapshot during cooldown. SSO-only routes retain their own login cooldown. The coaching snapshot reports `no_data` when HRV or Body Battery receives a successful response without usable readings. Garmin's terms describe the Personal API as for individual use, not multi-user hosting.
 
 ## Render deployment
 
