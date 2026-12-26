@@ -110,7 +110,9 @@ function messageForStatus(
 ): string {
   const request = `${method} ${path}`;
   if (status === 401)
-    return `${request} failed: GARMIN_TOKEN was rejected or has expired`;
+    return path.startsWith("Personal API ")
+      ? `${request} failed: access token rejected after re-exchange`
+      : `${request} failed: GARMIN_TOKEN was rejected or has expired`;
   if (status === 403) return `${request} failed: Garmin denied this request`;
   if (status === 429) return `${request} failed: Garmin rate limit reached`;
   if (status >= 500)
@@ -130,6 +132,29 @@ function defaultRequester(
       text: response.text,
       content: Buffer.from(response.content),
     }));
+}
+
+// The documented Personal API uses standard HTTPS, not browser impersonation.
+// Never forward its credentials through redirects or expose transport details.
+async function personalRequester(
+  method: GarminMethod,
+  url: string,
+  options: GarminRequestOptions
+): Promise<GarminResponse> {
+  try {
+    const response = await fetch(url, {
+      method,
+      headers: options.headers,
+      redirect: "error",
+      signal: AbortSignal.timeout(Math.ceil(options.timeout * 1000)),
+    });
+    const content = Buffer.from(await response.arrayBuffer());
+    return { status: response.status, text: content.toString("utf8"), content };
+  } catch {
+    throw new Error(
+      `Garmin Personal API ${method === "POST" ? "token exchange" : "read"} transport failed`
+    );
+  }
 }
 
 function validApiPath(path: string): string {
@@ -212,6 +237,7 @@ export class GarminClient {
   private readonly timeout?: number;
   private readonly impersonate: string;
   private readonly requester: GarminRequester;
+  private readonly personalRequester: GarminRequester;
   private readonly tokenProvider?: GarminTokenProvider;
   private readonly personal?: PersonalApiTokenProvider;
   private readonly personalBase?: string;
@@ -235,6 +261,7 @@ export class GarminClient {
       process.env.GARMIN_IMPERSONATE ||
       DEFAULT_IMPERSONATE;
     this.requester = options.requester || defaultRequester;
+    this.personalRequester = options.requester || personalRequester;
     this.hasSso = Boolean(options.tokenProvider) || credentialsConfigured;
     this.retryDelaysMs = options.retryDelaysMs ?? [1000, 3000];
     this.sleep =
@@ -249,7 +276,7 @@ export class GarminClient {
       this.personal = new PersonalApiTokenProvider({
         apiKey: personalKey,
         baseUrl: this.personalBase,
-        requester: this.requester,
+        requester: this.personalRequester,
         impersonate: this.impersonate,
         timeoutSeconds: this.timeout || timeoutSeconds(),
       });
@@ -306,8 +333,7 @@ export class GarminClient {
     if (method === "GET" && this.personal) {
       const route = toPersonalRoute(path, mergedParams);
       if (route) {
-        const viaPersonal = await this.sendPersonal(this.personal, route);
-        if (viaPersonal) return viaPersonal;
+        return this.sendPersonal(this.personal, route);
       }
     }
     const options: GarminRequestOptions = {
@@ -327,21 +353,22 @@ export class GarminClient {
     return this.requester(method, url.toString(), options);
   }
 
-  // Read-only Personal API path (no SSO login). Returns undefined when the
-  // request should fall back to the SSO-backed connectapi route.
+  // Mapped Personal API reads must never trigger an SSO login when the
+  // configured key or endpoint fails. Surface the actual failure instead.
   private async sendPersonal(
     provider: PersonalApiTokenProvider,
     route: PersonalRoute
-  ): Promise<GarminResponse | undefined> {
+  ): Promise<GarminResponse> {
     const url = new URL(`${this.personalBase}/${route.path}`);
     Object.entries(route.params).forEach(([key, value]) => {
       url.searchParams.set(key, String(value));
     });
-    try {
-      let refreshed = false;
-      for (let attempt = 0; ; attempt += 1) {
-        const token = await provider.getToken();
-        const response = await this.requester("GET", url.toString(), {
+    let refreshed = false;
+    for (let attempt = 0; ; attempt += 1) {
+      const token = await provider.getToken();
+      let response: GarminResponse;
+      try {
+        response = await this.personalRequester("GET", url.toString(), {
           headers: {
             Accept: "application/json, application/octet-stream;q=0.9",
             Authorization: `Bearer ${token}`,
@@ -349,23 +376,29 @@ export class GarminClient {
           impersonate: this.impersonate,
           timeout: this.timeout || timeoutSeconds(),
         });
-        if (response.status === 401 && !refreshed) {
-          refreshed = true;
-          provider.invalidate(token);
-          continue;
-        }
-        const retryable = response.status === 429 || response.status >= 500;
-        if (retryable && attempt < this.retryDelaysMs.length) {
-          await this.sleep(this.retryDelaysMs[attempt]);
-          continue;
-        }
-        const unsupported = [400, 401, 403, 404].includes(response.status);
-        if (unsupported && this.hasSso) return undefined;
-        return response;
+      } catch {
+        throw new Error(
+          `Garmin Personal API read transport failed: ${route.path}`
+        );
       }
-    } catch (error) {
-      if (this.hasSso) return undefined;
-      throw error;
+      if (response.status === 401 && !refreshed) {
+        refreshed = true;
+        provider.invalidate(token);
+        continue;
+      }
+      const retryable = response.status >= 500;
+      if (retryable && attempt < this.retryDelaysMs.length) {
+        await this.sleep(this.retryDelaysMs[attempt]);
+        continue;
+      }
+      if (response.status < 200 || response.status >= 300) {
+        throw new GarminApiError(
+          "GET",
+          `Personal API ${route.path}`,
+          response.status
+        );
+      }
+      return response;
     }
   }
 

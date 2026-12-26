@@ -170,18 +170,23 @@ export class PersonalApiTokenProvider {
   }
 
   private async exchange(): Promise<string> {
-    const response = await this.options.requester(
-      "POST",
-      `${this.options.baseUrl}/${TOKEN_PATH}`,
-      {
-        headers: {
-          Accept: "application/json, text/plain;q=0.9",
-          Authorization: `ApiKey ${this.options.apiKey}`,
-        },
-        impersonate: this.options.impersonate,
-        timeout: this.options.timeoutSeconds || 30,
-      }
-    );
+    let response;
+    try {
+      response = await this.options.requester(
+        "POST",
+        `${this.options.baseUrl}/${TOKEN_PATH}`,
+        {
+          headers: {
+            Accept: "application/json, text/plain;q=0.9",
+            Authorization: `ApiKey ${this.options.apiKey}`,
+          },
+          impersonate: this.options.impersonate,
+          timeout: this.options.timeoutSeconds || 30,
+        }
+      );
+    } catch {
+      throw new Error("Garmin Personal API token exchange transport failed");
+    }
     if (response.status === 401 || response.status === 403) {
       throw new Error(
         "Garmin Personal API key was rejected: it may be expired or deleted. Create a new key in Garmin Connect settings."
@@ -195,7 +200,13 @@ export class PersonalApiTokenProvider {
         `Garmin Personal API token exchange failed with HTTP ${response.status}`
       );
     }
-    this.cached = parseTokenResponse(response.text, this.now());
+    try {
+      this.cached = parseTokenResponse(response.text, this.now());
+    } catch {
+      throw new Error(
+        "Garmin Personal API token exchange returned an invalid response"
+      );
+    }
     return this.cached.token;
   }
 }

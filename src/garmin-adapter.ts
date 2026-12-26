@@ -47,6 +47,96 @@ function metrics(value: unknown, allowed: RegExp): Record<string, unknown> {
   return output;
 }
 
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value)
+    ? value
+    : undefined;
+}
+
+// Personal API provides the Body Battery time series as indexed columns.
+// Use descriptors, not a fixed column position or a feedback-event level.
+export function bodyBatterySummary(value: unknown, date: string) {
+  if (!Array.isArray(value)) {
+    return metrics(
+      value,
+      /bodyBattery|charged|drained|highest|lowest|current|latestValue|minValue|maxValue/i
+    );
+  }
+  const report = value.map(record).find((item) => item.date === date);
+  if (!report) return {};
+  const descriptors = Array.isArray(report.bodyBatteryValueDescriptorDTOList)
+    ? report.bodyBatteryValueDescriptorDTOList.map(record)
+    : [];
+  const column = (key: string) => {
+    const index = descriptors.find(
+      (item) => item.bodyBatteryValueDescriptorKey === key
+    )?.bodyBatteryValueDescriptorIndex;
+    return typeof index === "number" && Number.isInteger(index) && index >= 0
+      ? index
+      : undefined;
+  };
+  const levelColumn = column("bodyBatteryLevel");
+  const timeColumn = column("timestamp");
+  const samples: { level: number; timestamp: number }[] = [];
+  if (
+    levelColumn !== undefined &&
+    timeColumn !== undefined &&
+    Array.isArray(report.bodyBatteryValuesArray)
+  ) {
+    for (const row of report.bodyBatteryValuesArray) {
+      if (!Array.isArray(row)) continue;
+      const level = finiteNumber(row[levelColumn]);
+      const rawTime = row[timeColumn];
+      const timestamp =
+        typeof rawTime === "string"
+          ? Date.parse(rawTime)
+          : finiteNumber(rawTime);
+      if (
+        level !== undefined &&
+        level >= 0 &&
+        level <= 100 &&
+        timestamp !== undefined &&
+        Number.isFinite(timestamp)
+      ) {
+        samples.push({ level, timestamp });
+      }
+    }
+  }
+  samples.sort((a, b) => a.timestamp - b.timestamp);
+  const latest = samples.at(-1);
+  const output: Record<string, unknown> = {};
+  const charged = finiteNumber(report.charged);
+  const drained = finiteNumber(report.drained);
+  if (charged !== undefined) output.charged = charged;
+  if (drained !== undefined) output.drained = drained;
+  if (latest) {
+    output.current = latest.level;
+    output.highest = Math.max(...samples.map((sample) => sample.level));
+    output.lowest = Math.min(...samples.map((sample) => sample.level));
+    output.latestReadingTimestamp = latest.timestamp;
+  }
+  return output;
+}
+
+export function hrvSummary(value: unknown) {
+  const root = record(value);
+  const summary = record(root.hrvSummary ?? root);
+  const result: Record<string, unknown> = {};
+  for (const key of ["weeklyAvg", "lastNightAvg", "lastNight5MinHigh"]) {
+    const number = finiteNumber(summary[key]);
+    if (number !== undefined) result[key] = number;
+  }
+  if (typeof summary.status === "string") result.status = summary.status;
+  const baseline = record(summary.baseline);
+  const bounds = Object.fromEntries(
+    ["lowUpper", "balancedLow", "balancedUpper", "markerValue"]
+      .filter((key) => finiteNumber(baseline[key]) !== undefined)
+      .map((key) => [key, baseline[key]])
+  );
+  if (Object.keys(bounds).length) result.baseline = bounds;
+  return result;
+}
+
 export function activitySummary(value: unknown) {
   return array(value)
     .slice(0, 10)
@@ -150,7 +240,10 @@ export class GarminAdapter implements GarminWorkoutTransport {
           nonSleepBufferMinutes: 60,
         })
       ),
-      settled("bodyBattery", this.client.get(GarminRoutes.bodyBattery)),
+      settled(
+        "bodyBattery",
+        this.client.get(GarminRoutes.bodyBattery, { date })
+      ),
       settled("hrv", this.client.get(GarminRoutes.hrv(date))),
       settled(
         "heartRate",
@@ -171,6 +264,20 @@ export class GarminAdapter implements GarminWorkoutTransport {
     const data = (name: string) =>
       byName[name]?.status === "ok" ? byName[name].data : null;
     const profile = data("profile") as RawProfile | null;
+    const hrv = hrvSummary(data("hrv"));
+    const bodyBattery = bodyBatterySummary(data("bodyBattery"), date);
+    const noData = new Set<string>();
+    if (
+      typeof hrv.lastNightAvg !== "number" &&
+      typeof hrv.weeklyAvg !== "number"
+    )
+      noData.add("hrv");
+    if (
+      typeof bodyBattery.current !== "number" &&
+      typeof bodyBattery.latestValue !== "number" &&
+      typeof bodyBattery.bodyBatteryLevel !== "number"
+    )
+      noData.add("bodyBattery");
     return {
       freshness: {
         observedAt: new Date().toISOString(),
@@ -178,7 +285,9 @@ export class GarminAdapter implements GarminWorkoutTransport {
         sources: Object.fromEntries(
           sources.map(({ name, status, ...source }) => [
             name,
-            status === "ok" ? { status } : { status, error: source.error },
+            status === "ok"
+              ? { status: noData.has(name) ? "no_data" : status }
+              : { status, error: source.error },
           ])
         ),
       },
@@ -190,11 +299,8 @@ export class GarminAdapter implements GarminWorkoutTransport {
         data("sleep"),
         /sleepScore|totalSleep|deepSleep|lightSleep|remSleep|awakeSleep|sleepNeed|startTimestamp|endTimestamp/i
       ),
-      hrv: metrics(data("hrv"), /hrv|weeklyAvg|lastNightAvg|status|baseline/i),
-      bodyBattery: metrics(
-        data("bodyBattery"),
-        /bodyBattery|charged|drained|highest|lowest|current/i
-      ),
+      hrv,
+      bodyBattery,
       restingHeartRate: metrics(
         data("heartRate"),
         /restingHeartRate|restingHr/i

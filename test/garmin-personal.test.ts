@@ -116,14 +116,14 @@ test("reads use the key-derived bearer token, cached across calls", async () => 
   );
 });
 
-test("re-exchanges once on 401 and retries 429 with backoff", async () => {
+test("re-exchanges once on 401 and retries 503 with backoff", async () => {
   let tokens = 0;
   let reads = 0;
   const { client } = harness((call) => {
     if (call.method === "POST") return res(200, jwt(4_000_000_000 + ++tokens));
     reads += 1;
     if (reads === 1) return res(401);
-    if (reads === 2) return res(429);
+    if (reads === 2) return res(503);
     return res(200, "[1]");
   });
   assert.deepEqual(await client.get("hrv-service/hrv/2026-10-24"), [1]);
@@ -141,7 +141,7 @@ test("persistent 429 surfaces a rate-limit error without touching SSO", async ()
       error.status === 429 &&
       !error.message.includes(KEY)
   );
-  assert.equal(calls.filter((call) => call.method === "GET").length, 3);
+  assert.equal(calls.filter((call) => call.method === "GET").length, 1);
 });
 
 test("unsupported routes explain the read-only limit when SSO is not configured", async () => {
@@ -196,5 +196,55 @@ test("personal key alone satisfies config validation", () => {
         GARMIN_PERSONAL_API_BASE_URL: "http://insecure.example",
       }),
     /GARMIN_PERSONAL_API_BASE_URL/
+  );
+});
+
+test("configured Personal API errors do not fall back to SSO", async () => {
+  let ssoCalls = 0;
+  const tokenProvider = {
+    getToken: async () => {
+      ssoCalls++;
+      throw new Error("SSO should not be called");
+    },
+    recoverRejectedToken: async () => {
+      ssoCalls++;
+      throw new Error("SSO should not be called");
+    },
+  };
+  const rejected = harness(() => res(403), { tokenProvider });
+  await assert.rejects(
+    rejected.client.get("hrv-service/hrv/2026-10-24"),
+    /Personal API key was rejected/
+  );
+  const failed = harness(
+    (call) =>
+      call.method === "POST" ? res(200, jwt(4_000_000_000)) : res(404),
+    { tokenProvider }
+  );
+  await assert.rejects(
+    failed.client.get("hrv-service/hrv/2026-10-24"),
+    /Personal API.*404/
+  );
+  const malformed = harness(() => res(200, '{"unexpected":"sensitive"}'), {
+    tokenProvider,
+  });
+  await assert.rejects(
+    malformed.client.get("hrv-service/hrv/2026-10-24"),
+    /invalid response/
+  );
+  assert.equal(ssoCalls, 0);
+});
+
+test("Body Battery mapping preserves the requested date", () => {
+  assert.deepEqual(
+    toPersonalRoute(
+      "wellness-service/wellness/bodyBattery/messagingToday",
+      { date: "2026-10-23" },
+      "2026-10-24"
+    ),
+    {
+      path: "wellness-service/wellness/bodyBattery/reports/daily",
+      params: { startDate: "2026-10-23", endDate: "2026-10-23" },
+    }
   );
 });
